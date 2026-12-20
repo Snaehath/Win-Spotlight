@@ -85,6 +85,7 @@ Spotlight-Win has no accounts, ads or telemetry, and it never sends your searche
 - **The index stays on your PC.** File names, launch history and saved shortcuts are kept in `%APPDATA%\com.spotlight.launcher\`.
 - **One network request, only when you ask for it.** When you type a currency conversion, the app fetches exchange rates from [frankfurter.app](https://www.frankfurter.app/), a free service publishing European Central Bank rates. Rates are cached for an hour, and no query text is sent.
 - **Your browser handles the web.** Opening a URL or running `> g` hands the link to your default browser.
+- **Other apps on your PC can use the search.** Apps running under your Windows account can search and open indexed items through a local pipe. Nothing is sent over the network.
 
 To reset everything, quit the app from the tray and delete `%APPDATA%\com.spotlight.launcher\` and `%APPDATA%\spotlight\launcher\`.
 

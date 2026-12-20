@@ -1,6 +1,6 @@
 [package]
 name = "spotlight-win"
-version = "0.6.0"
+version = "0.6.2"
 description = "Spotlight-Win"
 authors = ["you"]
 edition = "2021"
@@ -26,6 +26,7 @@ notify-debouncer-mini = "0.4.1"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 md5 = "0.8.0"
 regex = "1"
+tokio = { version = "1", features = ["net", "io-util", "rt", "sync", "time"] }
 
 [profile.release]
 opt-level = "z"     # Optimize for size

@@ -1,13 +1,13 @@
 use crate::history::HistoryManager;
-use crate::indexer::SearchItem;
-use crate::ranking::{compute_score, ScoredIndex};
+use crate::indexer::{ItemType, SearchItem};
+use crate::ranking::compute_score;
 use crate::commands::{CommandRegistry, CommandResult, eval_expression};
 use crate::index_engine::IndexEngine;
 
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use tauri::State;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::collections::{HashMap, HashSet};
 
 pub struct AppCache {
@@ -148,6 +148,223 @@ pub fn compute_semantic_subtitle(item: &SearchItem) -> Option<String> {
     clean_parent_breadcrumb(&item.path, false)
 }
 
+/// Locks a mutex even if another thread panicked while holding it. The caches
+/// stay structurally valid, and the launcher must not go down with that thread.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why an item matched the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchKind {
+    Exact,
+    Prefix,
+    Acronym,
+    /// Every query word starts a word in the name.
+    Word,
+    Fuzzy,
+    /// No query; the item only passed the filters.
+    Filter,
+}
+
+/// Restricts which indexed items may be returned. Empty fields match everything.
+#[derive(Debug, Default)]
+pub struct IndexFilter {
+    pub categories: Vec<String>,
+    pub item_type: Option<ItemType>,
+    /// Folder name to look for among an item's parents, as made by `compact_name`.
+    pub within: Option<String>,
+}
+
+impl IndexFilter {
+    fn accepts(&self, item: &SearchItem) -> bool {
+        (self.categories.is_empty() || self.categories.contains(&item.category))
+            && self.item_type.as_ref().is_none_or(|t| *t == item.item_type)
+            && self.within.as_ref().is_none_or(|w| has_parent_folder(&item.path, w))
+    }
+}
+
+/// Lowercase letters and digits only: "ComfyUI_windows" → "comfyuiwindows".
+pub fn compact_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn has_parent_folder(path: &str, compact: &str) -> bool {
+    if compact.is_empty() {
+        return false;
+    }
+    std::path::Path::new(path).parent().is_some_and(|parent| {
+        parent.components().any(|c| match c {
+            std::path::Component::Normal(n) => compact_name(&n.to_string_lossy()).contains(compact),
+            _ => false,
+        })
+    })
+}
+
+/// How many items survive each ranking stage.
+pub struct SearchLimits {
+    /// Hits requested from Tantivy.
+    pub pool: usize,
+    /// Best text matches kept for history-aware ranking.
+    pub candidates: usize,
+    /// Rows returned.
+    pub results: usize,
+}
+
+impl SearchLimits {
+    // Word-prefix regex queries are constant-score, so Tantivy's top-N is in
+    // arbitrary order. Pull a generous pool and rank it ourselves below;
+    // with only 64, a common word ("readme", "report") could drop the file
+    // the user wanted before ranking ever saw it.
+    pub const UI: SearchLimits = SearchLimits { pool: 400, candidates: 48, results: 10 };
+    /// Keep every match, for callers that filter or sort the whole set.
+    pub const ALL: SearchLimits = SearchLimits {
+        pool: usize::MAX,
+        candidates: usize::MAX,
+        results: usize::MAX,
+    };
+}
+
+/// A ranked hit: its composite score and the reason it matched.
+#[derive(Debug, Clone, Copy)]
+pub struct Hit {
+    pub score: f32,
+    pub kind: MatchKind,
+}
+
+/// Finds and ranks indexed items for `query`, best first. Shared by the search
+/// window and the Byte link. `project` copies out what the caller needs, so
+/// nothing is cloned that won't be used; it runs while the cache is locked.
+/// An empty query returns every item that passes the filter.
+pub fn search_index<T>(
+    cache: &AppCache,
+    engine: &IndexEngine,
+    history_manager: &HistoryManager,
+    query: &str,
+    filter: &IndexFilter,
+    limits: &SearchLimits,
+    project: impl Fn(&SearchItem, Hit) -> T,
+) -> Vec<T> {
+    let query_lower = query.to_lowercase();
+    let now = crate::ranking::current_timestamp_secs();
+
+    // ── Stage 1: Candidate Retrieval (Tantivy Inverted Index + In-Memory Guarantee) ─
+    let tantivy_candidates = engine.search_candidates(query, limits.pool);
+
+    let items = lock(&cache.apps);
+    let path_lookup = lock(&cache.path_lookup);
+    let app_indices = lock(&cache.app_indices);
+
+    let mut candidates: Vec<(i64, usize, MatchKind)> = Vec::with_capacity(64);
+    let mut candidate_seen: HashSet<usize> = HashSet::with_capacity(64);
+
+    for (cand_path, _tantivy_score) in tantivy_candidates {
+        let Some(&idx) = path_lookup.get(&cand_path) else { continue };
+        let Some(item) = items.get(idx) else { continue };
+        if !filter.accepts(item) { continue; }
+
+        let is_exact = item.normalized_name == query_lower
+            || (item.item_type == ItemType::File
+                && file_stem_lower(&item.normalized_name) == query_lower);
+        let is_prefix = item.normalized_name.starts_with(&query_lower);
+        // Every Tantivy hit already matches each query word as a word prefix
+        // ("rep" → "Annual Report.pptx"). That must rank *below* a name that
+        // starts with the query; previously it scored 1000 per word, above
+        // the 700 given to true prefixes.
+        let (mut score, kind) = if is_exact {
+            (1200, MatchKind::Exact)
+        } else if is_prefix {
+            (700, MatchKind::Prefix)
+        } else {
+            (450, MatchKind::Word)
+        };
+        if item.category == "APP" {
+            score += 150;
+        }
+        if candidate_seen.insert(idx) {
+            candidates.push((score, idx, kind));
+        }
+    }
+
+    if query.is_empty() {
+        let all = items.iter().enumerate().filter(|(_, item)| filter.accepts(item));
+        candidates.extend(all.map(|(idx, _)| (0, idx, MatchKind::Filter)));
+    }
+
+    // In-Memory Application Scan: Bounded strictly to installed applications (~100-300 items)
+    // Guarantees all installed apps are instantly found even if uncommitted in Tantivy
+    let matcher = SkimMatcherV2::default();
+    for &idx in app_indices.iter() {
+        if query.is_empty() || candidate_seen.contains(&idx) {
+            continue;
+        }
+        let Some(item) = items.get(idx) else { continue };
+        if !filter.accepts(item) { continue; }
+
+        let is_exact = item.normalized_name == query_lower;
+        let is_prefix = item.normalized_name.starts_with(&query_lower);
+        let is_acronym = !item.acronym.is_empty() && item.acronym.starts_with(&query_lower);
+
+        let base_score = if is_exact {
+            Some((1200, MatchKind::Exact))
+        } else if is_prefix {
+            Some((700, MatchKind::Prefix))
+        } else if is_acronym {
+            Some((500, MatchKind::Acronym))
+        } else {
+            matcher.fuzzy_match(&item.name, query).map(|s| (s, MatchKind::Fuzzy))
+        };
+
+        if let Some((s, kind)) = base_score {
+            candidate_seen.insert(idx);
+            candidates.push((s + 150, idx, kind)); // APP category priority
+        }
+    }
+    drop(app_indices);
+    drop(path_lookup);
+
+    // ── Stage 2: Bounded Top-K Selection ────────────────────────────────────
+    if candidates.len() > limits.candidates {
+        candidates.select_nth_unstable_by(limits.candidates, |a, b| b.0.cmp(&a.0));
+        candidates.truncate(limits.candidates);
+    }
+
+    // ── Stage 3: Personal Composite Ranking ─────────────────────────────────
+    // Aggregate launch frequency and recency across canonical path and all alternate paths
+    let mut scored: Vec<(&SearchItem, Hit)> = candidates
+        .into_iter()
+        .filter_map(|(match_score, idx, kind)| {
+            let item = items.get(idx)?;
+            let mut count = 0u64;
+            let mut last_ts = 0u64;
+            let mut time_score = 0.0f32;
+
+            for path in std::iter::once(&item.path).chain(&item.alternate_paths) {
+                let (c, ts) = history_manager.get_launch_stats(path);
+                count += c;
+                last_ts = last_ts.max(ts);
+                time_score = time_score.max(history_manager.get_time_score(path));
+            }
+
+            let is_app = item.category == "APP";
+            let score = compute_score(match_score, count, last_ts, time_score, is_app, now);
+            Some((item, Hit { score, kind }))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.score.partial_cmp(&a.1.score).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Materialize only the rows the caller asked for
+    scored
+        .into_iter()
+        .take(limits.results)
+        .map(|(item, hit)| project(item, hit))
+        .collect()
+}
+
 // search
 #[tauri::command]
 pub fn search_items(
@@ -184,9 +401,6 @@ pub fn search_items(
         actual_query = stripped.trim();
     }
 
-    let items = state.apps.lock().unwrap();
-    let path_lookup = state.path_lookup.lock().unwrap();
-
     // ── 2. Empty query: show recents ───────────────────────────────────────
     if actual_query.is_empty() && forced_category != Some("COMMAND") {
         // A category/type filter should not fall back to the unfiltered
@@ -194,6 +408,8 @@ pub fn search_items(
         if forced_category.is_some() || forced_item_type.is_some() {
             return Vec::new();
         }
+        let items = lock(&state.apps);
+        let path_lookup = lock(&state.path_lookup);
         return build_recents(
             &history_manager,
             &items,
@@ -204,138 +420,22 @@ pub fn search_items(
         );
     }
 
+    // ── 3–5. Candidate retrieval and ranking ────────────────────────────────
+    let filter = IndexFilter {
+        categories: forced_category.map(str::to_string).into_iter().collect(),
+        item_type: forced_item_type.clone(),
+        within: None,
+    };
+    let mut file_results = search_index(
+        &state,
+        &index_state.0,
+        &history_manager,
+        actual_query,
+        &filter,
+        &SearchLimits::UI,
+        |item, _| SearchResult::from(item.clone()),
+    );
     let matcher = SkimMatcherV2::default();
-    let query_lower = actual_query.to_lowercase();
-    let now = crate::ranking::current_timestamp_secs();
-
-    // ── 3. Stage 1: Candidate Retrieval (Tantivy Inverted Index + In-Memory Guarantee) ─
-    let mut candidates: Vec<(i64, usize)> = Vec::with_capacity(64);
-    let mut candidate_seen: HashSet<usize> = HashSet::with_capacity(64);
-
-    // 3.1 Retrieve candidates from Tantivy inverted index.
-    // Word-prefix regex queries are constant-score, so Tantivy's top-N is in
-    // arbitrary order. Pull a generous pool and rank it ourselves below;
-    // with only 64, a common word ("readme", "report") could drop the file
-    // the user wanted before ranking ever saw it.
-    const TANTIVY_POOL: usize = 400;
-    let tantivy_candidates = index_state.0.search_candidates(actual_query, TANTIVY_POOL);
-    for (cand_path, _tantivy_score) in tantivy_candidates {
-        if let Some(&idx) = path_lookup.get(&cand_path) {
-            let item = &items[idx];
-            if let Some(cat) = forced_category {
-                if item.category != cat { continue; }
-            }
-            if let Some(ref itype) = forced_item_type {
-                if item.item_type != *itype { continue; }
-            }
-
-            let is_exact = item.normalized_name == query_lower
-                || (item.item_type == crate::indexer::ItemType::File
-                    && file_stem_lower(&item.normalized_name) == query_lower);
-            let is_prefix = item.normalized_name.starts_with(&query_lower);
-            // Every Tantivy hit already matches each query word as a word prefix
-            // ("rep" → "Annual Report.pptx"). That must rank *below* a name that
-            // starts with the query; previously it scored 1000 per word, above
-            // the 700 given to true prefixes.
-            let mut score = if is_exact {
-                1200
-            } else if is_prefix {
-                700
-            } else {
-                450
-            };
-            if item.category == "APP" {
-                score += 150;
-            }
-            if candidate_seen.insert(idx) {
-                candidates.push((score, idx));
-            }
-        }
-    }
-
-    // 3.2 In-Memory Application Scan: Bounded strictly to installed applications (~100-300 items)
-    // Guarantees all installed apps are instantly found even if uncommitted in Tantivy
-    let app_indices = state.app_indices.lock().unwrap();
-    for &idx in app_indices.iter() {
-        if candidate_seen.contains(&idx) {
-            continue;
-        }
-        let item = &items[idx];
-        if let Some(cat) = forced_category {
-            if item.category != cat { continue; }
-        }
-        if let Some(ref itype) = forced_item_type {
-            if item.item_type != *itype { continue; }
-        }
-
-        let is_exact = item.normalized_name == query_lower;
-        let is_prefix = item.normalized_name.starts_with(&query_lower);
-        let is_acronym = !item.acronym.is_empty() && item.acronym.starts_with(&query_lower);
-
-        let base_score = if is_exact {
-            Some(1200)
-        } else if is_prefix {
-            Some(700)
-        } else if is_acronym {
-            Some(500)
-        } else {
-            matcher.fuzzy_match(&item.name, actual_query)
-        };
-
-        if let Some(mut s) = base_score {
-            s += 150; // APP category priority
-            candidate_seen.insert(idx);
-            candidates.push((s, idx));
-        }
-    }
-
-    // ── 4. Stage 2: Bounded Top-K Selection ─────────────────────────────────
-    const MAX_CANDIDATES: usize = 48;
-    if candidates.len() > MAX_CANDIDATES {
-        candidates.select_nth_unstable_by(MAX_CANDIDATES, |a, b| b.0.cmp(&a.0));
-        candidates.truncate(MAX_CANDIDATES);
-    }
-
-    // ── 5. Stage 3: Personal Composite Ranking ──────────────────────────────
-    // Aggregate launch frequency and recency across canonical path and all alternate paths
-    let mut scored_indices: Vec<ScoredIndex> = candidates
-        .into_iter()
-        .map(|(match_score, idx)| {
-            let item = &items[idx];
-            let mut count = 0u64;
-            let mut last_ts = 0u64;
-            let mut time_score = 0.0f32;
-
-            let (c, ts) = history_manager.get_launch_stats(&item.path);
-            count += c;
-            last_ts = last_ts.max(ts);
-            time_score = time_score.max(history_manager.get_time_score(&item.path));
-
-            for alt_path in &item.alternate_paths {
-                let (c, ts) = history_manager.get_launch_stats(alt_path);
-                count += c;
-                last_ts = last_ts.max(ts);
-                time_score = time_score.max(history_manager.get_time_score(alt_path));
-            }
-
-            let is_app = item.category == "APP";
-            let score = compute_score(match_score, count, last_ts, time_score, is_app, now);
-            ScoredIndex::new(idx, score)
-        })
-        .collect();
-
-    scored_indices.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Materialize only the top 10 items — ranked within their true semantic categories
-    const TOP_K: usize = 10;
-    let mut file_results: Vec<SearchResult> = scored_indices
-        .into_iter()
-        .take(TOP_K)
-        .map(|s| SearchResult::from(items[s.index].clone()))
-        .collect();
-
-    drop(path_lookup);
-    drop(items); // release locks early
 
     // ── 6. Ambient Intent Layer ──────────────────────────────────────────────
     let is_command_filter = forced_category == Some("COMMAND");
@@ -354,7 +454,7 @@ pub fn search_items(
 
 /// "quarterly report.pptx" → "quarterly report", so typing a file's name without
 /// its extension counts as an exact match.
-fn file_stem_lower(name_lower: &str) -> &str {
+pub fn file_stem_lower(name_lower: &str) -> &str {
     match name_lower.rfind('.') {
         Some(dot) if dot > 0 => &name_lower[..dot],
         _ => name_lower,

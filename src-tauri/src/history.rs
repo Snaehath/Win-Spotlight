@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use tauri::Manager;
 use chrono::{Local, Timelike};
+use crate::search::lock;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LaunchRecord {
@@ -60,7 +61,7 @@ impl HistoryManager {
     }
 
     pub fn load(&self) -> History {
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = lock(&self.cache);
         if let Some(h) = &*cache {
             return h.clone();
         }
@@ -70,50 +71,51 @@ impl HistoryManager {
         history
     }
 
-    pub fn save(&self, history: &History) {
-        let mut cache = self.cache.lock().unwrap();
-        *cache = Some(history.clone());
-        
+    /// Applies `change` and writes the result to disk. The lock is held
+    /// throughout, so launches from the window and the Byte link can't
+    /// overwrite each other.
+    fn update(&self, change: impl FnOnce(&mut History)) {
+        let mut cache = lock(&self.cache);
+        let history = cache.get_or_insert_with(|| self.load_from_disk());
+        change(history);
+
         if let Ok(content) = serde_json::to_string_pretty(history) {
             let _ = fs::write(&self.path, content);
         }
     }
 
     pub fn record_launch(&self, item_path: String) {
-        let mut history = self.load();
         let now = Local::now().timestamp() as u64;
         let hour = Local::now().hour() as usize;
 
-        if let Some(record) = history.records.iter_mut().find(|r| r.path == item_path) {
-            record.count += 1;
-            record.last_launched = now;
-            record.hourly_distribution[hour] += 1;
-        } else {
-            let mut record = LaunchRecord {
-                path: item_path,
-                count: 1,
-                last_launched: now,
-                hourly_distribution: [0; 24],
-            };
-            record.hourly_distribution[hour] = 1;
-            history.records.push(record);
-        }
+        self.update(|history| {
+            if let Some(record) = history.records.iter_mut().find(|r| r.path == item_path) {
+                record.count += 1;
+                record.last_launched = now;
+                record.hourly_distribution[hour] += 1;
+            } else {
+                let mut record = LaunchRecord {
+                    path: item_path,
+                    count: 1,
+                    last_launched: now,
+                    hourly_distribution: [0; 24],
+                };
+                record.hourly_distribution[hour] = 1;
+                history.records.push(record);
+            }
 
-        // Sort by recency (newest first)
-        history.records.sort_by(|a, b| b.last_launched.cmp(&a.last_launched));
+            // Sort by recency (newest first)
+            history.records.sort_by(|a, b| b.last_launched.cmp(&a.last_launched));
 
-        // Prune old history if it gets too large (keep top 100)
-        if history.records.len() > 100 {
+            // Prune old history if it gets too large (keep top 100)
             history.records.truncate(100);
-        }
-
-        self.save(&history);
+        });
     }
 
     /// Fast in-memory lookup of launch stats (count, last_launched_secs)
     /// without cloning the History struct.
     pub fn get_launch_stats(&self, item_path: &str) -> (u64, u64) {
-        let mut cache_guard = self.cache.lock().unwrap();
+        let mut cache_guard = lock(&self.cache);
         if cache_guard.is_none() {
             *cache_guard = Some(self.load_from_disk());
         }
@@ -129,7 +131,7 @@ impl HistoryManager {
     /// Get the "Time Relevance" score for a path based on current hour without cloning.
     /// Scale: 0.0 to 1.0
     pub fn get_time_score(&self, item_path: &str) -> f32 {
-        let mut cache_guard = self.cache.lock().unwrap();
+        let mut cache_guard = lock(&self.cache);
         if cache_guard.is_none() {
             *cache_guard = Some(self.load_from_disk());
         }
@@ -156,19 +158,17 @@ impl HistoryManager {
     }
 
     pub fn remove_entry(&self, item_path: &str) {
-        let mut history = self.load();
-        history.records.retain(|r| r.path != item_path);
-        self.save(&history);
+        self.update(|history| history.records.retain(|r| r.path != item_path));
     }
 
     pub fn clear_web_history(&self) {
-        let mut history = self.load();
         // Remove all entries that start with COMMAND: and look like URLs
         // We keep other commands like sys or calc if desired, but here we purge web-related ones.
-        history.records.retain(|r| {
-            !(r.path.starts_with("COMMAND:http") || r.path.starts_with("COMMAND:www."))
+        self.update(|history| {
+            history.records.retain(|r| {
+                !(r.path.starts_with("COMMAND:http") || r.path.starts_with("COMMAND:www."))
+            })
         });
-        self.save(&history);
     }
 }
 

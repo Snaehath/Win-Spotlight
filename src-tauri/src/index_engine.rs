@@ -215,6 +215,8 @@ impl IndexEngine {
             }
         };
 
+        // TopDocs allocates for `limit` up front and rejects 0.
+        let limit = limit.min(searcher.num_docs() as usize).max(1);
         if let Ok(top) = searcher.search(&query, &TopDocs::with_limit(limit)) {
             return top.into_iter().filter_map(|(score, addr)| {
                 searcher.doc::<TantivyDocument>(addr).ok().and_then(|d| {

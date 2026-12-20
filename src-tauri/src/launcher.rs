@@ -1,7 +1,7 @@
 use std::os::windows::process::CommandExt;
 use tauri::{State, AppHandle};
 use crate::history::HistoryManager;
-use crate::search::{AppCache, CommandState};
+use crate::search::{lock, AppCache, CommandState};
 use crate::commands::execute_command_result;
 
 // launcher
@@ -28,32 +28,57 @@ pub fn launch_app(
         }
     }
 
-    // Persist to adaptive JSON history (for Recents UI + Time Ranking)
-    history_manager.record_launch(path.clone());
-
-    // Ensure the path was properly identified in the AppCache or is a valid URL
-    let is_url = path.starts_with("http://") || path.starts_with("https://");
-
-    if !is_url {
-        let is_valid = {
-            let items = cache.apps.lock().unwrap();
-            items.iter().any(|item| item.path == path || item.alternate_paths.contains(&path))
-        };
-        
-        if !is_valid {
-            return Err("Path validation failed: Path not present in search index. Launch aborted for security.".to_string());
-        }
-
-        if !std::path::Path::new(&path).exists() {
-            return Err("Path validation failed: File no longer exists on disk.".to_string());
-        }
+    if path.starts_with("http://") || path.starts_with("https://") {
+        // Persist to adaptive JSON history (for Recents UI + Time Ranking)
+        history_manager.record_launch(path.clone());
+        crate::shell::open_path_or_url(&path)?;
+        return Ok(true); // Hide window
     }
 
-    // Launch the item or URL securely via native ShellExecuteW.
-    // Handles URLs in default browser, apps, files, and folders with default associations.
-    crate::shell::open_path_or_url(&path).map_err(|e| e.to_string())?;
+    if let Err(e) = open_indexed(&cache, &history_manager, &path, crate::shell::open_path_or_url) {
+        // The window has always counted failed attempts as launches too.
+        history_manager.record_launch(path);
+        return Err(match e {
+            OpenError::NotIndexed => "Path validation failed: Path not present in search index. Launch aborted for security.".to_string(),
+            OpenError::NotFound => "Path validation failed: File no longer exists on disk.".to_string(),
+            OpenError::Failed(message) => message,
+        });
+    }
 
     Ok(true) // Hide window
+}
+
+#[derive(Debug, PartialEq)]
+pub enum OpenError {
+    NotIndexed,
+    NotFound,
+    Failed(String),
+}
+
+/// Checks that `path` is in the search index and still exists on disk.
+pub fn check_indexed(cache: &AppCache, path: &str) -> Result<(), OpenError> {
+    // Every indexed path and alternate path is a key in `path_lookup`.
+    if !lock(&cache.path_lookup).contains_key(path) {
+        return Err(OpenError::NotIndexed);
+    }
+    if !std::path::Path::new(path).exists() {
+        return Err(OpenError::NotFound);
+    }
+    Ok(())
+}
+
+/// Opens an indexed item with `open` and records the launch once it succeeds.
+/// Commands and URLs are never in the index, so they can't be opened here.
+pub fn open_indexed(
+    cache: &AppCache,
+    history_manager: &HistoryManager,
+    path: &str,
+    open: impl Fn(&str) -> Result<(), String>,
+) -> Result<(), OpenError> {
+    check_indexed(cache, path)?;
+    open(path).map_err(OpenError::Failed)?;
+    history_manager.record_launch(path.to_string());
+    Ok(())
 }
 
 #[tauri::command]

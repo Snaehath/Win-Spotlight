@@ -57,19 +57,6 @@ pub fn compute_score(
         + (context_norm * W_CONTEXT_COMPONENT)
 }
 
-/// Lightweight scored index for zero-clone ranking in hot paths
-#[derive(Debug, Copy, Clone)]
-pub struct ScoredIndex {
-    pub index: usize,
-    pub score: f32,
-}
-
-impl ScoredIndex {
-    pub fn new(index: usize, score: f32) -> Self {
-        ScoredIndex { index, score }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,15 +94,15 @@ mod tests {
         let start = std::time::Instant::now();
         const CANDIDATE_COUNT: usize = 10_000;
 
-        let mut scored: Vec<ScoredIndex> = (0..CANDIDATE_COUNT)
+        let mut scored: Vec<(usize, f32)> = (0..CANDIDATE_COUNT)
             .map(|i| {
                 let match_score = ((i % 1200) + 100) as i64;
                 let score = compute_score(match_score, (i % 50) as u64, now - (i as u64 * 3600), 0.5, i % 2 == 0, now);
-                ScoredIndex::new(i, score)
+                (i, score)
             })
             .collect();
 
-        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let elapsed = start.elapsed();
 
         println!(

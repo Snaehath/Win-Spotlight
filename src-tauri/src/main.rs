@@ -16,6 +16,7 @@ mod watcher;
 mod currency;
 mod system_info;
 mod process;
+mod byte_link;
 
 use std::sync::{Arc, Mutex};
 use indexer::{scan_items, get_base_scan_paths};
@@ -254,6 +255,9 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            // ── Byte link (local named pipe) ─────────────────────────────────
+            byte_link::start(app.handle().clone());
 
             Ok(())
         })
